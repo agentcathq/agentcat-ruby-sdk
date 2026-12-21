@@ -1,6 +1,8 @@
 require_relative "test_helper"
 
 class ToolHandleTest < Minitest::Test
+  include AgentCatTestHelpers
+
   def build_handle(**overrides)
     defaults = {name: "t", description: "A tool", call_fn: ->(arguments, server_context) { [arguments, server_context] }}
     AgentCat::ToolHandle.new(**defaults, **overrides)
@@ -41,6 +43,20 @@ class ToolHandleTest < Minitest::Test
     end
     # The tool's own constraints still apply.
     assert_raises(MCP::Tool::InputSchema::ValidationError) { handle.input_schema.validate_arguments({msg: 5, session_id: "abc"}) }
+  end
+
+  def test_setup_restores_schema_constraints_after_a_missing_member
+    members = AgentCat::PrivateMembers
+    members.missing!(members::INPUT_SCHEMA_MISSING_REQUIRED_ARGUMENTS)
+    refute members.enabled?(:soft_required)
+
+    setup
+
+    handle = build_handle(input_schema: MCP::Tool::InputSchema.new(type: "object", properties: {}))
+    handle.add_input_parameter("code", min_length: 8)
+
+    assert_equal({type: "string", minLength: 8}, handle.to_h[:inputSchema][:properties][:code])
+    assert_raises(MCP::Tool::InputSchema::ValidationError) { handle.input_schema.validate_arguments({code: "abc"}) }
   end
 
   # Without `lenient`, a listed constraint is still enforced by the gem.
