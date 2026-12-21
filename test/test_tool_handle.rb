@@ -1,6 +1,12 @@
 require_relative "test_helper"
 
 class ToolHandleTest < Minitest::Test
+  # An earlier test can turn off a feature that depends on the gem's internals. These
+  # tests need every feature on, so they start from a clean state.
+  def setup
+    AgentCat.reset!
+  end
+
   def build_handle(**overrides)
     defaults = {name: "t", description: "A tool", call_fn: ->(arguments, server_context) { [arguments, server_context] }}
     AgentCat::ToolHandle.new(**defaults, **overrides)
