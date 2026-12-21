@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
 ### Behavior changes
 
 - **Sessions take one step.** The agent sends one `session_id` value for the whole
@@ -133,7 +135,8 @@ follows Semantic Versioning: a breaking change needs a new major version.
 - A placeholder that reserves the `agentcat` gem name on RubyGems. It
   contains no SDK code.
 
-[Unreleased]: https://github.com/agentcathq/agentcat-ruby-sdk/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/agentcathq/agentcat-ruby-sdk/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/agentcathq/agentcat-ruby-sdk/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/agentcathq/agentcat-ruby-sdk/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/agentcathq/agentcat-ruby-sdk/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/agentcathq/agentcat-ruby-sdk/releases/tag/v1.0.0
