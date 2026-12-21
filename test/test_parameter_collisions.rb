@@ -69,10 +69,9 @@ class ParameterCollisionsTest < Minitest::Test
     server = build_server(tools: [owning_tool(:session_id), echo_tool])
     client = track(server, project_id: PROJECT_ID)
 
-    result = tool_result(server, "echo", {msg: "hello", context: "checking the echo tool"})
-    meta = agentcat_meta(result)
+    tool_result(server, "echo", {msg: "hello", context: "checking the echo tool"})
 
-    assert AgentCat::SessionManager.valid?(meta[:session_id])
+    assert session_id?(client.last_event[:session_id])
     assert_equal "checking the echo tool", client.last_event[:user_intent]
     assert listed_tool(server, "echo")[:inputSchema][:properties].key?(:session_id)
   end

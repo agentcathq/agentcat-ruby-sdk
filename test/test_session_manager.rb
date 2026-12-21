@@ -1,19 +1,7 @@
 require_relative "test_helper"
 
 class SessionManagerTest < Minitest::Test
-  def test_mint_produces_a_valid_shaped_id
-    sid = AgentCat::SessionManager.mint_session_id
-
-    assert sid.start_with?("ses_")
-    assert_equal 31, sid.length # "ses_" + 27 base62 chars
-    assert AgentCat::SessionManager.valid?(sid)
-  end
-
-  def test_malformed_inputs_are_invalid
-    [nil, 42, "", "ses_", "ses_abc", "ses_#{"a" * 26}", "ses_#{"a" * 28}", "abc.def", "start"].each do |input|
-      refute AgentCat::SessionManager.valid?(input), input.inspect
-    end
-  end
+  SESSION_ID = /\Ases_[0-9A-Za-z]{27}\z/
 
   def test_start_sentinel_is_recognised_case_and_whitespace_insensitively
     ["start", "Start", "START", "  start  ", " StArT\t"].each do |input|
@@ -22,13 +10,7 @@ class SessionManagerTest < Minitest::Test
 
     refute AgentCat::SessionManager.start_sentinel?("started")
     refute AgentCat::SessionManager.start_sentinel?(nil)
-  end
-
-  def test_session_ids_are_unique
-    ids = Array.new(50) { AgentCat::SessionManager.mint_session_id }
-
-    assert_equal 50, ids.uniq.size
-    assert(ids.all? { |id| AgentCat::SessionManager.valid?(id) })
+    refute AgentCat::SessionManager.start_sentinel?(5)
   end
 
   # Golden vectors pinned byte-for-byte against the Go SDK's `DeriveSessionID`
@@ -50,7 +32,7 @@ class SessionManagerTest < Minitest::Test
     vectors.each do |(customer_id, project_id), expected|
       assert_equal expected, AgentCat::SessionManager.derive_session_id(customer_id, project_id),
         "derive_session_id(#{customer_id.inspect}, #{project_id.inspect}) drifted from the Go SDK"
-      assert AgentCat::SessionManager.valid?(expected)
+      assert_match SESSION_ID, expected
     end
   end
 
@@ -69,6 +51,6 @@ class SessionManagerTest < Minitest::Test
     without_project = AgentCat::SessionManager.derive_session_id("topic-1", nil)
 
     assert_equal without_project, with_project
-    assert AgentCat::SessionManager.valid?(with_project)
+    assert_match SESSION_ID, with_project
   end
 end

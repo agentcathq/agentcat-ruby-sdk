@@ -15,7 +15,7 @@ class TracingAndContextOptionsTest < Minitest::Test
     assert_equal %w[msg context], schema[:required]
   end
 
-  def test_tracing_off_runs_the_tool_without_an_event_or_mint_back
+  def test_tracing_off_runs_the_tool_without_an_event
     server = build_server
     identify_calls = 0
     identify = ->(*) {

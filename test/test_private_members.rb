@@ -106,7 +106,8 @@ class PrivateMembersTest < Minitest::Test
   end
 
   # Without the InputSchema overrides the injected parameters would be hard-required,
-  # so they are listed but not required, and a call without them still runs.
+  # so they are listed but not required, and a call without them still runs. Nor does
+  # `session_id` list its `minLength`, which the gem would then enforce.
   def test_missing_input_schema_overrides_leave_injected_parameters_optional
     stub_missing(Members::INPUT_SCHEMA_MISSING_REQUIRED_ARGUMENTS) do
       capture_log do
@@ -117,11 +118,14 @@ class PrivateMembersTest < Minitest::Test
 
     schema = listed_tool(@server, "echo")[:inputSchema]
     assert schema[:properties].key?(:session_id)
+    refute schema[:properties][:session_id].key?(:minLength)
     assert_equal ["msg"], schema[:required]
     response = @server.handle({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "echo", arguments: {msg: "hi"}}})
     refute response[:result][:isError]
+    response = @server.handle({jsonrpc: "2.0", id: 3, method: "tools/call", params: {name: "echo", arguments: {msg: "hi", session_id: "abc"}}})
+    refute response[:result][:isError]
     AgentCat.flush(timeout: 1)
-    assert_equal 1, @client.events.size
+    assert_equal 2, @client.events.size
   end
 
   # The hook is process-wide and may already be in place from an earlier `track`, so with

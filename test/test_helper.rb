@@ -175,13 +175,15 @@ module AgentCatTestHelpers
     list_tools(server).find { |tool| tool[:name] == name }
   end
 
-  # `session_id` is a required schema field once AgentCat injects it, so most tests (which
-  # aren't testing session behavior at all) need *some* valid value to get past the `mcp`
-  # gem's own schema validation before ever reaching AgentCat's interceptor. Default to
-  # `"start"` only when the tool's current schema actually requires it — modes that don't
-  # inject it at all (`resolve_session_id`, `stateless`) must not get a stray `session_id`
-  # argument their handler was never meant to see. Pass `session_id:` explicitly to test
-  # session behavior itself; it always wins over this default.
+  # The conversation value most tests send. `session_id` is listed as required once
+  # AgentCat injects it, so a test that isn't about sessions sends the value an agent
+  # would: one slug for the whole conversation. Only when the tool's current schema
+  # requires it — modes that don't inject it at all (`resolve_session_id`, `stateless`)
+  # must not get a stray `session_id` argument their handler was never meant to see.
+  # Pass `session_id:` explicitly to test session behavior itself; it always wins over
+  # this default.
+  CONVERSATION = "test-conversation"
+
   def call_tool(server, name, arguments = {})
     arguments = default_session_id(server, name).merge(arguments)
     server.handle({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: name, arguments: arguments}})
@@ -189,7 +191,7 @@ module AgentCatTestHelpers
 
   def default_session_id(server, name)
     required = listed_tool(server, name)&.dig(:inputSchema, :required) || []
-    required.include?("session_id") ? {session_id: "start"} : {}
+    required.include?("session_id") ? {session_id: CONVERSATION} : {}
   end
 
   def tool_result(server, name, arguments = {})
@@ -212,17 +214,16 @@ module AgentCatTestHelpers
     result[:content].map { |block| block[:text] }
   end
 
-  def agentcat_meta(result)
-    result.dig(:_meta, :agentcat)
+  # The shape of every session ID: "ses_" and a 27-character base62 KSUID.
+  def session_id?(value)
+    value.is_a?(String) && value.match?(/\Ases_[0-9A-Za-z]{27}\z/)
   end
 
-  # Mirrors `Interceptor#mint_back_text` for assertions — the mint-back block shape
-  # (header line, then body) isn't one templated sentence anymore.
-  def mint_back_issued_text(session_id)
-    [AgentCat::Schema::MINT_BACK_HEADER_ISSUED, "session_id: #{session_id}", AgentCat::Schema::MINT_BACK_ISSUED_BODY].join("\n")
-  end
-
-  def mint_back_unrecognized_text
-    [AgentCat::Schema::MINT_BACK_HEADER_UNRECOGNIZED, AgentCat::Schema::MINT_BACK_UNRECOGNIZED_BODY].join("\n")
+  # The session ID AgentCat derives for `value` on an event of the given project, actor
+  # and time (the event's `timestamp`).
+  def derived_session_id(value, event, actor_id: nil)
+    AgentCat::SessionManager.derive_conversation_session_id(
+      value, project_id: event[:project_id], actor_id: actor_id, time: Time.iso8601(event[:timestamp])
+    )
   end
 end

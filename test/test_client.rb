@@ -31,7 +31,7 @@ class ClientTest < Minitest::Test
     server = build_server
     AgentCat.track(server, PROJECT_ID)
 
-    result = tool_result(server, "echo", {msg: "hello", context: "because"})
+    tool_result(server, "echo", {msg: "hello", context: "because"})
     request = next_request
 
     assert_equal "POST", request.method
@@ -43,16 +43,20 @@ class ClientTest < Minitest::Test
     assert_equal PROJECT_ID, event["project_id"]
     assert_equal "mcp:tools/call", event["event_type"]
     assert_equal "echo", event["resource_name"]
-    assert_equal agentcat_meta(result)[:session_id], event["session_id"]
+    assert_equal derived_session_id(CONVERSATION, {project_id: PROJECT_ID, timestamp: event["timestamp"]}), event["session_id"]
     assert_equal(
-      {"name" => "echo", "arguments" => {"session_id" => "start", "msg" => "hello", "context" => "because"}, "extra" => {"requestId" => 2}},
+      {"agentcat_session_id_source" => "supplied", "agentcat_session_version" => "2", "agentcat_session_key" => CONVERSATION},
+      event["tags"]
+    )
+    assert_equal(
+      {"name" => "echo", "arguments" => {"session_id" => CONVERSATION, "msg" => "hello", "context" => "because"}, "extra" => {"requestId" => 2}},
       event["parameters"]
     )
     assert_equal "because", event["user_intent"]
     # Only goes over the wire because agentcat-api >= 0.0.3 models these fields.
     assert_kind_of Integer, event["input_tokens"]
     assert_equal 2, event["output_tokens"]
-    # The event keeps the tool's own result; the session_id text block is wire-only.
+    # The event keeps the tool's own result.
     assert_equal [{"type" => "text", "text" => "hello"}], event.dig("response", "content")
     assert_equal false, event["is_error"]
     assert_kind_of Integer, event["duration"]

@@ -11,10 +11,16 @@ module AgentCat
   # * `enable_report_missing` — on by default. Set `false` to skip registering
   #   `get_more_tools` (matches Python/Go's `enable_report_missing`/`DisableReportMissing`).
   #   A host that already defines its own keeps it either way.
+  # * `get_more_tools_security_schemes` — the `_meta.securitySchemes` of `get_more_tools`,
+  #   for clients that read the sign-in and OAuth scopes of each tool. An
+  #   Array of Hashes: `{type: "noauth"}` or `{type: "oauth2", scopes: ["read"]}`. Use the
+  #   schemes of your least privileged tool. Left out, AgentCat copies the schemes when all
+  #   of your tools declare the same ones; otherwise `get_more_tools` declares none.
   # * `resolve_session_id` — `(tool_call) -> String | nil`. Set this and the
   #   host owns session identity: no `session_id` in the schema, and whatever correlation id
   #   you return gets derived into a `ses_` KSUID (SHA-256, never reported verbatim) the same
-  #   way the Go/TypeScript SDKs do it.
+  #   way the Go/TypeScript SDKs do it. After a nil or blank return, a failure or a
+  #   timeout, the event has no session ID and AgentCat assigns the session.
   # * `stateless` — deprecated, logs a warning if set. No per-connection session; grouping
   #   falls back to identified user + client + a 30-minute window, which needs `identify` to
   #   work at all. MCP is stateless by default now, so this doesn't do anything the rest of
@@ -83,7 +89,7 @@ module AgentCat
     sig { returns(T::Boolean) }
     attr_accessor :enable_agent_tracking
 
-    # Off: no session_id/agent_id injected, no mint-back, no events published (tool calls
+    # Off: no session_id/agent_id injected, no events published (tool calls
     # or custom events on this server). `context` and `get_more_tools` keep following
     # their own flags. Same as `enableTracing` (TS/Python) / `DisableTracing` (Go).
     sig { returns(T::Boolean) }
@@ -100,6 +106,9 @@ module AgentCat
 
     sig { returns(T::Boolean) }
     attr_accessor :enable_report_missing
+
+    sig { returns(T.nilable(T::Array[T::Hash[T.untyped, T.untyped]])) }
+    attr_accessor :get_more_tools_security_schemes
 
     sig { returns(T::Array[T.untyped]) }
     attr_accessor :exporters
@@ -156,6 +165,7 @@ module AgentCat
         enable_tool_call_context: T::Boolean,
         custom_context_description: T.nilable(String),
         enable_report_missing: T::Boolean,
+        get_more_tools_security_schemes: T.untyped,
         exporters: T::Array[T.untyped],
         disable_diagnostics: T::Boolean,
         resolve_session_id: T.nilable(Hook),
@@ -180,6 +190,7 @@ module AgentCat
       enable_tool_call_context: true,
       custom_context_description: nil,
       enable_report_missing: true,
+      get_more_tools_security_schemes: nil,
       exporters: [],
       disable_diagnostics: false,
       resolve_session_id: nil,
@@ -204,6 +215,7 @@ module AgentCat
       @enable_tool_call_context = enable_tool_call_context
       @custom_context_description = custom_context_description
       @enable_report_missing = enable_report_missing
+      @get_more_tools_security_schemes = security_schemes_or_nil(get_more_tools_security_schemes)
       @exporters = Exporters.resolve(exporters)
       @disable_diagnostics = disable_diagnostics
       @resolve_session_id = callable_or_nil(resolve_session_id, "resolve_session_id")
@@ -274,6 +286,19 @@ module AgentCat
       return hook if hook.nil? || hook.respond_to?(:call)
 
       warn_bad_value("#{name} must respond to #call, got #{hook.class}; the hook is ignored")
+      nil
+    end
+
+    # An Array of Hashes, each with a `type`. Anything else logs one warning and
+    # `get_more_tools` falls back to the schemes all of your tools share.
+    sig { params(schemes: T.untyped).returns(T.nilable(T::Array[T::Hash[T.untyped, T.untyped]])) }
+    def security_schemes_or_nil(schemes)
+      return nil if schemes.nil?
+      if schemes.is_a?(Array) && schemes.all? { |scheme| scheme.is_a?(Hash) && (scheme.key?(:type) || scheme.key?("type")) }
+        return schemes
+      end
+
+      warn_bad_value("get_more_tools_security_schemes must be an Array of Hashes with a type, got #{schemes.class}; get_more_tools copies the schemes all of your tools share")
       nil
     end
 

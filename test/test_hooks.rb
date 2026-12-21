@@ -89,7 +89,7 @@ class HooksTest < Minitest::Test
 
     tool_result(server, "echo", {msg: "hello"})
 
-    assert_equal(["agentcat_session_id_source"], client.last_event[:tags].keys)
+    assert_equal(%w[agentcat_session_id_source agentcat_session_version agentcat_session_key], client.last_event[:tags].keys)
   end
 
   def test_failing_event_tags_does_not_break_call_or_drop_event

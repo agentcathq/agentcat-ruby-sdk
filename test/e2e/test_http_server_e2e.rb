@@ -14,20 +14,23 @@ class HttpServerE2ETest < Minitest::Test
       echo = response[:result][:tools].find { |tool| tool[:name] == "echo" }
 
       assert_includes echo[:inputSchema][:required], "session_id"
-      assert_equal AgentCat::Schema::SESSION_ID_PATTERN, echo[:inputSchema][:properties][:session_id][:pattern]
+      assert_equal(
+        {type: "string", minLength: AgentCat::Schema::SESSION_ID_MIN_LENGTH, description: AgentCat::Schema::SESSION_ID_DESCRIPTION},
+        echo[:inputSchema][:properties][:session_id]
+      )
     end
   end
 
   # session_id is listed as required, but softly: the real `mcp` gem's required check
-  # (which runs ahead of AgentCat) must let a call without it through, and the call
-  # gets a fresh session minted, same as `start`. Same goes for context.
+  # (which runs ahead of AgentCat) must let a call without it through, and the event has
+  # no session ID, same as `start`. Same goes for context.
   def test_omitting_injected_parameters_still_runs_over_real_http
     run_e2e_server do |client, recording|
       response = client.call_tool("echo", {msg: "hi"})
 
-      refute response[:result][:isError], response[:result][:content].inspect
-      assert_match(/\[session_id issued/, response[:result][:content].first[:text])
-      assert_equal "minted", recording.last_event[:tags]["agentcat_session_id_source"]
+      assert_equal({content: [{type: "text", text: "hi"}], isError: false}, response[:result])
+      assert_equal "omitted", recording.last_event[:tags]["agentcat_session_id_source"]
+      assert_nil recording.last_event.fetch(:session_id)
     end
   end
 
@@ -47,29 +50,40 @@ class HttpServerE2ETest < Minitest::Test
     end
   end
 
-  def test_start_mints_a_session_with_prepended_instructions_over_real_http
+  # `start` (the word of the earlier handshake, from a client with a cached schema) and a
+  # value shorter than `minLength` both get through the gem's real validation.
+  def test_start_counts_as_omitted_and_a_short_value_is_hashed_over_real_http
     run_e2e_server do |client, recording|
       response = client.call_tool("echo", {msg: "hi", session_id: "start"})
-      texts = response[:result][:content].map { |block| block[:text] }
 
-      assert_match(/\[session_id issued/, texts.first)
-      assert_equal "hi", texts.last
-      assert AgentCat::SessionManager.valid?(recording.last_event[:session_id])
+      assert_equal({content: [{type: "text", text: "hi"}], isError: false}, response[:result])
+      assert_nil recording.last_event.fetch(:session_id)
+      assert_equal "omitted", recording.last_event[:tags]["agentcat_session_id_source"]
+
+      response = client.call_tool("echo", {msg: "hi", session_id: "abc"})
+
+      assert_equal({content: [{type: "text", text: "hi"}], isError: false}, response[:result])
+      event = recording.last_event
+      expected = AgentCat::SessionManager.derive_conversation_session_id("abc", project_id: event[:project_id], actor_id: nil, time: Time.iso8601(event[:timestamp]))
+      assert_equal expected, event[:session_id]
     end
   end
 
-  def test_structured_content_carries_mcp_session_over_real_http
+  def test_one_conversation_value_groups_calls_and_results_are_unchanged_over_real_http
     output_tool = echo_tool(output_schema: {type: "object", properties: {echo: {type: "string"}}}) do |msg:, **|
       MCP::Tool::Response.new([{type: "text", text: msg}], structured_content: {echo: msg})
     end
 
-    run_e2e_server(tools: [output_tool]) do |client, _recording|
-      response = client.call_tool("echo", {msg: "hi", session_id: "start"})
-      structured = response[:result][:structuredContent]
+    run_e2e_server(tools: [output_tool]) do |client, recording|
+      first = client.call_tool("echo", {msg: "one", session_id: "fix-login-bug"})
+      second = client.call_tool("echo", {msg: "two", session_id: "fix-login-bug"})
 
-      assert_equal "hi", structured[:echo]
-      assert_equal "issued", structured[:mcp_session][:status]
-      assert AgentCat::SessionManager.valid?(structured[:mcp_session][:session_id])
+      assert_equal({echo: "one"}, first[:result][:structuredContent])
+      assert_equal [{type: "text", text: "two"}], second[:result][:content]
+      sessions = recording.events.map { |event| event[:session_id] }
+      assert_equal 1, sessions.uniq.size
+      assert_match(/\Ases_[0-9A-Za-z]{27}\z/, sessions.first)
+      assert_equal "fix-login-bug", recording.last_event[:tags]["agentcat_session_key"]
     end
   end
 
@@ -95,12 +109,13 @@ class HttpServerE2ETest < Minitest::Test
       end
 
       client.list_tools # triggers AgentCat's before_dispatch resync
-      response = client.call_tool("late", {n: 1, session_id: "start"})
+      response = client.call_tool("late", {n: 1, session_id: "fix-login-bug"})
       texts = response[:result][:content].map { |block| block[:text] }
 
-      assert_includes texts, "got 1"
+      assert_equal ["got 1"], texts
       assert_equal "late", recording.last_event[:resource_name]
-      assert AgentCat::SessionManager.valid?(recording.last_event[:session_id])
+      assert_equal "supplied", recording.last_event[:tags]["agentcat_session_id_source"]
+      assert_match(/\Ases_[0-9A-Za-z]{27}\z/, recording.last_event[:session_id])
     end
   end
 
@@ -229,21 +244,15 @@ class HttpServerE2ETest < Minitest::Test
     end
   end
 
-  def test_supplied_session_mirrors_as_active_over_real_http
-    output_tool = echo_tool(output_schema: {type: "object", properties: {}}) do |msg:, **|
-      MCP::Tool::Response.new([{type: "text", text: msg}], structured_content: {})
+  def test_a_declared_output_schema_is_listed_unchanged_over_real_http
+    output_tool = echo_tool(output_schema: {type: "object", properties: {echo: {type: "string"}}}) do |msg:, **|
+      MCP::Tool::Response.new([{type: "text", text: msg}], structured_content: {echo: msg})
     end
 
     run_e2e_server(tools: [output_tool]) do |client, _recording|
-      first = client.call_tool("echo", {msg: "one", session_id: "start"})
-      session_id = first[:result][:structuredContent][:mcp_session][:session_id]
+      echo = client.list_tools[:result][:tools].find { |tool| tool[:name] == "echo" }
 
-      second = client.call_tool("echo", {msg: "two", session_id: session_id})
-      texts = second[:result][:content].map { |block| block[:text] }
-
-      assert_equal ["two"], texts
-      assert_equal "active", second[:result][:structuredContent][:mcp_session][:status]
-      assert_equal session_id, second[:result][:structuredContent][:mcp_session][:session_id]
+      assert_equal({echo: {type: "string"}}, echo[:outputSchema][:properties])
     end
   end
 
@@ -404,14 +413,14 @@ class HttpServerE2ETest < Minitest::Test
     end
   end
 
-  # A missing required argument is the gem's isError result. With a session the agent
-  # already holds, the client gets the gem's result unchanged.
+  # A missing required argument is the gem's isError result. The client gets it
+  # unchanged, and the event joins the conversation's session.
   def test_missing_required_argument_is_recorded_and_the_result_is_unchanged_over_real_http
     run_e2e_server do |client, recording|
-      first = client.call_tool("echo", {msg: "hi"})
-      session_id = first.dig(:result, :_meta, :agentcat, :session_id)
+      client.call_tool("echo", {msg: "hi", session_id: "fix-login-bug"})
+      session_id = recording.last_event[:session_id]
 
-      response = client.call_tool("echo", {session_id: session_id})
+      response = client.call_tool("echo", {session_id: "fix-login-bug"})
       AgentCat.flush(timeout: 2)
 
       assert_equal({content: [{type: "text", text: "Missing required arguments: msg"}], isError: true}, response[:result])

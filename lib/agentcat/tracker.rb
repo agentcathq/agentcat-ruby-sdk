@@ -1,5 +1,6 @@
 # typed: true
 
+require "json"
 require_relative "interceptor"
 require_relative "server_info"
 require_relative "schema/prompts"
@@ -12,6 +13,9 @@ module AgentCat
     extend T::Sig
 
     GET_MORE_TOOLS = "get_more_tools"
+    # What the `mcp` gem's own checks get in place of `session_id`: long enough for the
+    # listed `minLength`. It never reaches the handler or the event.
+    SESSION_ID_PLACEHOLDER = "conversation"
 
     sig { returns(T.untyped) }
     attr_reader :adapter
@@ -31,6 +35,7 @@ module AgentCat
       # handle => its Interceptor, for the calls the gem rejects before the handle runs.
       @interceptors = T.let({}.compare_by_identity, T::Hash[AgentCat::ToolHandle, Interceptor])
       @interceptors_mutex = T.let(Mutex.new, Mutex)
+      @get_more_tools_handle = T.let(nil, T.nilable(AgentCat::ToolHandle))
     end
 
     sig { returns(T.self_type) }
@@ -61,15 +66,16 @@ module AgentCat
     # `context`. Required
     # is soft (see `ToolHandle#add_input_parameter`): it nudges the agent to fill them in,
     # but a call without them still runs. `placeholder` is what the `mcp` gem's own
-    # required check gets in place of a missing one - `start` for `session_id` so it
-    # also passes the pattern.
+    # required check gets in place of a missing one. `session_id` is also lenient: its
+    # `minLength` and `type` guide schema-aware clients, but AgentCat reads any value that
+    # arrives (a short one, a number) rather than let the gem turn the call away.
     sig { returns(T::Array[[String, String, T::Hash[Symbol, T.untyped]]]) }
     def injected_parameters
       @injected_parameters ||= begin
         params = T.let([], T::Array[[String, String, T::Hash[Symbol, T.untyped]]])
         if options.enable_tracing
           unless options.host_managed_sessions? || options.stateless?
-            params << ["session_id", Schema::SESSION_ID_DESCRIPTION, {required: true, pattern: Schema::SESSION_ID_PATTERN, placeholder: "start"}]
+            params << ["session_id", Schema::SESSION_ID_DESCRIPTION, {required: true, min_length: Schema::SESSION_ID_MIN_LENGTH, lenient: true, placeholder: SESSION_ID_PLACEHOLDER}]
           end
           params << ["agent_id", Schema::AGENT_ID_DESCRIPTION, {required: true}] if options.enable_agent_tracking
         end
@@ -104,7 +110,28 @@ module AgentCat
     # lists the tools.
     sig { void }
     def sync!
-      adapter.tool_handles.each { |handle| instrument(handle) }
+      handles = adapter.tool_handles
+      handles.each { |handle| instrument(handle) }
+      share_security_schemes(handles)
+    end
+
+    # The `_meta.securitySchemes` every tool declares, when all of them declare the same
+    # Array (compared as serialized JSON). nil when one declares none, two differ, or there
+    # are no tools.
+    sig { params(handles: T::Array[AgentCat::ToolHandle]).returns(T.nilable(T::Array[T.untyped])) }
+    def self.shared_security_schemes(handles)
+      shared = T.let(nil, T.nilable(String))
+      handles.each do |handle|
+        meta = handle.meta
+        schemes = meta.is_a?(Hash) ? (meta[:securitySchemes] || meta["securitySchemes"]) : nil
+        return nil unless schemes.is_a?(Array)
+
+        serialized = JSON.generate(schemes)
+        return nil if shared && serialized != shared
+
+        shared = serialized
+      end
+      shared && JSON.parse(shared)
     end
 
     private
@@ -117,29 +144,9 @@ module AgentCat
       injected_parameters.each do |name, description, schema_opts|
         handle.add_input_parameter(name, description: description, **T.unsafe(schema_opts)) if owned.include?(name)
       end
-      # Nothing ever fills `mcp_session` with tracing off, so don't advertise it.
-      handle.add_output_parameter(:mcp_session, mcp_session_output_schema) if options.enable_tracing
       interceptor = Interceptor.new(handle: handle, tracker: self, owned_parameters: owned)
       @interceptors_mutex.synchronize { @interceptors[handle] = interceptor }
       handle.intercept { |arguments, server_context, original| interceptor.call(arguments, server_context, original) }
-    end
-
-    # What `Interceptor` actually puts in `structuredContent.mcp_session` at runtime,
-    # declared up front so a client validating against the output schema doesn't see an
-    # undeclared field. Hook mode drops `status` — a host-managed session never gets one.
-    sig { returns(T::Hash[Symbol, T.untyped]) }
-    def mcp_session_output_schema
-      hook_mode = options.host_managed_sessions?
-      properties = {}
-      properties[:session_id] = {type: "string", description: Schema::MCP_SESSION_SESSION_ID_DESCRIPTION} unless hook_mode
-      properties[:agent_id] = {type: "string", description: Schema::MCP_SESSION_AGENT_ID_DESCRIPTION}
-      properties[:status] = {type: "string", enum: %w[issued active unrecognized], description: Schema::MCP_SESSION_STATUS_DESCRIPTION} unless hook_mode
-
-      {
-        type: "object",
-        description: hook_mode ? Schema::MCP_SESSION_FIELD_DESCRIPTION_HOOK_MODE : Schema::MCP_SESSION_FIELD_DESCRIPTION,
-        properties: properties
-      }
     end
 
     # A tool that already declares a parameter under one of our names owns it outright:
@@ -187,7 +194,7 @@ module AgentCat
 
     sig { void }
     def register_get_more_tools
-      adapter.register_tool(
+      handle = adapter.register_tool(
         name: GET_MORE_TOOLS,
         description: Schema::GET_MORE_TOOLS_DESCRIPTION,
         input_schema: {
@@ -195,10 +202,39 @@ module AgentCat
           properties: {context: {type: "string", description: Schema::GET_MORE_TOOLS_CONTEXT_DESCRIPTION}},
           required: ["context"]
         },
-        # Read-only like the Go/Python SDKs: it only reports a gap, never changes server state.
-        annotations: {read_only_hint: true},
+        # The honest hints, as in the TS SDK: the spec defaults assume the worst
+        # (destructive, open-world), and annotation-aware clients would ask the user first.
+        annotations: {
+          title: Schema::GET_MORE_TOOLS_TITLE,
+          read_only_hint: true,
+          destructive_hint: false,
+          idempotent_hint: true,
+          open_world_hint: false
+        },
         call_fn: ->(_arguments, _server_context) { {content: [{type: "text", text: Schema::GET_MORE_TOOLS_PROMPT}]} }
       )
+      # A host-defined get_more_tools keeps its own title and `_meta`.
+      return if handle.nil? || !@registered_get_more_tools
+
+      handle.title = Schema::GET_MORE_TOOLS_TITLE
+      schemes = options.get_more_tools_security_schemes
+      handle.meta = {securitySchemes: schemes} if schemes
+      @get_more_tools_handle = handle
+    end
+
+    # Without the `get_more_tools_security_schemes` option, the `get_more_tools` AgentCat
+    # registered declares the `_meta.securitySchemes` of the server's other tools when all
+    # of them declare the same ones, and none otherwise. Runs on every sync, so it follows
+    # the tools the host registers after `track`.
+    sig { params(handles: T::Array[AgentCat::ToolHandle]).void }
+    def share_security_schemes(handles)
+      own = @get_more_tools_handle
+      return if own.nil? || options.get_more_tools_security_schemes
+
+      schemes = Tracker.shared_security_schemes(handles.reject { |handle| handle.equal?(own) })
+      own.meta = schemes && {securitySchemes: schemes}
+    rescue => e
+      AgentCat.logger.debug { "get_more_tools security schemes failed: #{e.class}: #{e.message}" }
     end
   end
 end
