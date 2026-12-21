@@ -22,12 +22,12 @@ class DynamicToolRegistrationTest < Minitest::Test
     assert listed[:inputSchema][:properties].key?(:session_id), "expected session_id to be injected after a tools/list"
     assert listed[:inputSchema][:properties].key?(:context)
 
-    result = tool_result(server, "late", {msg: "hello"})
-    meta = agentcat_meta(result)
+    result = tool_result(server, "late", {msg: "hello", session_id: "fix-login-bug"})
 
-    assert_equal [mint_back_issued_text(meta[:session_id]), "hello"], texts_of(result)
-    assert AgentCat::SessionManager.valid?(meta[:session_id])
+    assert_equal ["hello"], texts_of(result)
     assert_equal "late", client.last_event[:resource_name]
+    assert_equal "supplied", client.last_event[:tags]["agentcat_session_id_source"]
+    assert_equal derived_session_id("fix-login-bug", client.last_event), client.last_event[:session_id]
   end
 
   def test_a_tool_defined_after_track_is_instrumented_on_a_direct_call_with_no_prior_list
@@ -35,13 +35,14 @@ class DynamicToolRegistrationTest < Minitest::Test
     client = track(server, project_id: PROJECT_ID)
     define_late_tool(server)
 
-    # No tools/list happened yet — `call_tool` (not `list_tools`) is the trigger here.
-    result = tool_result(server, "late", {msg: "hello"})
-    meta = agentcat_meta(result)
+    # No tools/list happened yet — the `tools/call` is the trigger here.
+    response = server.handle({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "late", arguments: {msg: "hello", session_id: "fix-login-bug"}}})
+    AgentCat.flush(timeout: 1)
 
-    assert_equal [mint_back_issued_text(meta[:session_id]), "hello"], texts_of(result)
-    assert AgentCat::SessionManager.valid?(meta[:session_id])
+    assert_equal ["hello"], texts_of(response[:result])
     assert_equal "late", client.last_event[:resource_name]
+    assert_equal "supplied", client.last_event[:tags]["agentcat_session_id_source"]
+    assert_equal derived_session_id("fix-login-bug", client.last_event), client.last_event[:session_id]
   end
 
   def test_calling_an_unknown_tool_name_does_not_raise
@@ -68,10 +69,9 @@ class DynamicToolRegistrationTest < Minitest::Test
     client = track(second_instance, project_id: PROJECT_ID)
     define_late_tool(second_instance)
 
-    result = tool_result(second_instance, "late", {msg: "hello"})
-    meta = agentcat_meta(result)
+    tool_result(second_instance, "late", {msg: "hello"})
 
-    assert AgentCat::SessionManager.valid?(meta[:session_id])
+    assert session_id?(client.last_event[:session_id])
     assert_equal "late", client.last_event[:resource_name]
   end
 
@@ -95,7 +95,7 @@ class DynamicToolRegistrationTest < Minitest::Test
     list_tools(server)
     tool_result(server, "echo", {msg: "hello"})
 
-    assert AgentCat::SessionManager.valid?(client.last_event[:session_id])
+    assert session_id?(client.last_event[:session_id])
   end
 
   def test_handle_json_entry_point_also_picks_up_late_tools

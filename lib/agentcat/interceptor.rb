@@ -19,10 +19,10 @@ module AgentCat
   # The per-tool call pipeline that Tracker installs on every ToolHandle:
   #
   # 1. normalize argument keys to strings
-  # 2. resolve the session (host resolver, agent-supplied id, or mint one)
+  # 2. resolve the session (host resolver, or the agent's conversation value)
   # 3. strip our injected params and invoke the real tool
-  # 4. mint the session id back into the result if we issued one
-  # 5. build an event, run the hook pipeline, publish it best-effort
+  # 4. build an event, run the hook pipeline, publish it best-effort
+  # 5. return the tool's result unchanged
   class Interceptor
     extend T::Sig
 
@@ -36,8 +36,13 @@ module AgentCat
     META_CLIENT_INFO_KEY = "io.modelcontextprotocol/clientInfo"
     META_PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 
-    # source: :minted, :supplied, :invalid, :hook, :stateless, or :foreign.
-    Session = Struct.new(:id, :source)
+    # source: :supplied, :omitted, :hook, :stateless, or :foreign.
+    # id: the session ID when it is known before the event (hook mode), else nil.
+    # key: the conversation value the agent sent (source :supplied only). The ID is
+    # derived from it when the event is built, after `identify`, at the event's time.
+    # version: SessionManager::SESSION_VERSION for the one-step handshake (:supplied,
+    # :omitted from the agent's argument), else nil.
+    Session = Struct.new(:id, :source, :key, :version)
 
     # The resource name of a call that names no tool, same as TS.
     UNKNOWN_TOOL = "Unknown Tool"
@@ -72,8 +77,8 @@ module AgentCat
     # A call the `mcp` gem answered before the tool ran (as in TS): no tool by that
     # name (`error`, the gem's exception, which it re-raises), or arguments that failed
     # its required or schema check (`result`, its isError result). Records one error
-    # event, resolving the session like a real call, and returns the result to send: an
-    # isError result gets the mint-back like any other (TS v1), an exception gets none.
+    # event, resolving the session like a real call, and returns the gem's result
+    # unchanged (nil for an exception, which the gem re-raises).
     sig do
       params(
         arguments: T.untyped,
@@ -90,7 +95,7 @@ module AgentCat
       session = resolve_session(args, tool_call)
       error_data = error ? nil : ErrorCapture.capture_result(result)
       publish(args, session, server_context, tool_call, identity: identity, result: result, error: error, error_data: error_data, started_at: started_at)
-      error ? result : safe_mint_back(result, session, args)
+      result
     end
 
     private
@@ -108,7 +113,7 @@ module AgentCat
     def intercept(arguments, server_context, original)
       args = (arguments || {}).transform_keys(&:to_s)
       # Tracing off: just keep our injected params (context, if that's still on) away from
-      # the handler. No identify, no session, no mint-back, no event.
+      # the handler. No identify, no session, no event.
       return original.call(args.except(*T.unsafe(@owned_parameters)), server_context) unless @tracker.options.enable_tracing
 
       # Built here, on the request thread: the hooks run on threads of their own, where
@@ -128,28 +133,9 @@ module AgentCat
         raise
       end
 
-      # The mint-back (session_id text, `mcp_session` mirror) is for the agent only. The
-      # event records the tool's own result, same as the TS SDK, so the dashboard and the
-      # output token count show what the tool returned, not our bookkeeping.
+      # The agent gets the tool's own result, untouched: AgentCat adds nothing to
+      # `content` or `structuredContent`. The event records the same result.
       publish(args, session, server_context, tool_call, identity: identity, result: result, started_at: started_at)
-      # An `input_required` round (SEP-2322 MRTR) isn't the answer yet: the agent will
-      # retry with its input, and that completing round carries the mint-back. Same as
-      # the Go/TS SDKs.
-      return result if input_required?(result)
-
-      safe_mint_back(result, session, args)
-    end
-
-    # `mint_back` builds a new response object (or Hash) from the tool's real result - a
-    # bug there must never turn a successful tool call into a failed one. Falls back to
-    # the tool's own, unannotated result; the agent loses the session text/mcp_session
-    # mirror for this one call, never the call itself.
-    sig { params(result: T.untyped, session: Session, args: T::Hash[String, T.untyped]).returns(T.untyped) }
-    def safe_mint_back(result, session, args)
-      mint_back(result, session, args)
-    rescue => e
-      Log.warn("could not add the session to the result of tool #{@tool_name}: #{e.class}")
-      AgentCat.logger.debug { "mint_back failed for #{@tool_name}: #{e.class}: #{e.message}" }
       result
     end
 
@@ -219,6 +205,11 @@ module AgentCat
       nil
     end
 
+    # The one-step handshake: the agent sends one value for the whole conversation, and
+    # the event's session ID is a hash of it (see `session_id_for`). An absent, empty or
+    # unusable value, or the `start` word of the earlier handshake, leaves the event with
+    # no session ID, and the AgentCat backend assigns the session. AgentCat never makes up
+    # a random session ID.
     sig { params(args: T::Hash[String, T.untyped], tool_call: T.nilable(ToolCall)).returns(Session).checked(:tests) }
     def resolve_session(args, tool_call)
       return Session.new(nil, :stateless) if @tracker.options.stateless?
@@ -230,35 +221,25 @@ module AgentCat
       # Tool owns its own session_id param — not ours to read.
       return Session.new(nil, :foreign) unless owns?("session_id")
 
-      provided = args["session_id"]
-      trimmed = provided.is_a?(String) ? provided.strip : nil
-
-      if trimmed.nil? || trimmed.empty? || SessionManager.start_sentinel?(trimmed)
-        Session.new(SessionManager.mint_session_id, :minted)
-      elsif SessionManager.valid?(trimmed)
-        Session.new(trimmed, :supplied)
+      key = SessionManager.conversation_value(args["session_id"])
+      if key
+        Session.new(nil, :supplied, key, SessionManager::SESSION_VERSION)
       else
-        # not ours — don't reissue, just go sessionless and let them resend or send "start"
-        Session.new(nil, :invalid)
+        Session.new(nil, :omitted, nil, SessionManager::SESSION_VERSION)
       end
     end
 
     # The host's correlation id never goes out verbatim; it's derived into a ses_ KSUID
-    # (SHA-256, same as Go/TypeScript). If the hook comes back blank or raises, we still
-    # mint a session rather than publishing with none — fail-open, same as Go/Java. Source
-    # stays :hook either way, not :minted: hook mode never puts session_id in the tool
-    # schema or shows mint-back text, and that has to hold whether the id came from the
-    # resolver or from this fallback.
+    # (SHA-256, same as Go/TypeScript). If the hook comes back blank, raises or times out,
+    # the event has no session ID (source :omitted) and the AgentCat backend assigns the
+    # session, same as the TS SDK.
     sig { params(resolver: T.untyped, tool_call: T.nilable(ToolCall)).returns(Session).checked(:tests) }
     def resolve_host_session(resolver, tool_call)
       resolved = tool_call && host_session_id(resolver, tool_call)
       trimmed = resolved.is_a?(String) ? resolved.strip : nil
+      return Session.new(nil, :omitted) if trimmed.nil? || trimmed.empty?
 
-      if trimmed.nil? || trimmed.empty?
-        Session.new(SessionManager.mint_session_id, :hook)
-      else
-        Session.new(SessionManager.derive_session_id(trimmed, @tracker.project_id), :hook)
-      end
+      Session.new(SessionManager.derive_session_id(trimmed, @tracker.project_id), :hook)
     end
 
     sig { params(resolver: T.untyped, tool_call: ToolCall).returns(T.nilable(String)).checked(:tests) }
@@ -266,105 +247,21 @@ module AgentCat
       id = Hooks.run(resolver, tool_call, timeout: hook_timeout, name: "resolve_session_id")
       id&.to_s
     rescue => e
-      Log.warn("resolve_session_id failed with #{e.class}; the call gets a new session")
+      Log.warn("resolve_session_id failed with #{e.class}; the event has no session ID")
       AgentCat.logger.debug { "resolve_session_id hook failed: #{e.class}: #{e.message}" }
       nil
     end
 
-    # Prepends a text block and sets _meta.agentcat when there's something for the agent
-    # to actually do (:minted, :invalid). Every other source still gets a mcp_session
-    # mirror on structured_content when there's one to report - :supplied as "active",
-    # :hook/:foreign/:stateless as agent_id alone, no status - just silently, with no text
-    # block and no _meta, since the agent already knows its session_id and hook/foreign
-    # modes never show it one at all. Matches the Go SDK's v2.1.0 wire shape.
-    sig { params(result: T.untyped, session: Session, args: T::Hash[String, T.untyped]).returns(T.untyped).checked(:tests) }
-    def mint_back(result, session, args)
-      case session.source
-      when :minted
-        text = mint_back_text(Schema::MINT_BACK_HEADER_ISSUED, "session_id: #{session.id}", Schema::MINT_BACK_ISSUED_BODY)
-        annotate(result, text, {session_id: session.id, instructions: text}, mcp_session_payload(session.id, "issued", args))
-      when :invalid
-        text = mint_back_text(Schema::MINT_BACK_HEADER_UNRECOGNIZED, Schema::MINT_BACK_UNRECOGNIZED_BODY)
-        annotate(result, text, {instructions: text}, mcp_session_payload(nil, "unrecognized", args))
-      when :supplied
-        annotate(result, nil, nil, mcp_session_payload(session.id, "active", args))
-      when :hook, :foreign, :stateless
-        annotate(result, nil, nil, mcp_session_payload(nil, nil, args))
-      else
-        # Unreachable - `Session.source` is one of the six values above - kept as a
-        # defensive fallback rather than letting an unexpected value fall through to nil.
-        result
-      end
-    end
+    # The event's session ID: the hook's, or one derived from the agent's conversation
+    # value, the project, the user `identify` resolved for this call and the UTC date of
+    # the event. Derived here, once identity is settled, because the user is part of the
+    # hash.
+    sig { params(session: Session, identity: T.nilable(UserIdentity), time: Time).returns(T.nilable(String)) }
+    def session_id_for(session, identity, time)
+      key = session.key
+      return session.id if key.nil?
 
-    # Matches the Go/TS mint-back block shape: a `[session_id ...]` marker line an agent
-    # can pattern-match on, then the rest.
-    sig { params(lines: String).returns(String) }
-    def mint_back_text(*lines)
-      lines.join("\n")
-    end
-
-    sig { params(session_id: T.nilable(String), status: T.nilable(String), args: T::Hash[String, T.untyped]).returns(T::Hash[Symbol, T.untyped]) }
-    def mcp_session_payload(session_id, status, args)
-      {session_id: session_id, agent_id: owned_value(args, "agent_id"), status: status}.compact
-    end
-
-    # `text`/`annotation` are nil for a silent mirror (nothing new to tell the agent, but
-    # still something to report structurally); `mcp_session` empty means there's nothing
-    # at all to add, agent_id included, so the result passes through untouched.
-    sig { params(result: T.untyped, text: T.nilable(String), annotation: T.nilable(T::Hash[Symbol, T.untyped]), mcp_session: T::Hash[Symbol, T.untyped]).returns(T.untyped).checked(:tests) }
-    def annotate(result, text, annotation, mcp_session)
-      return result if text.nil? && mcp_session.empty?
-
-      if mcp_response?(result)
-        annotated_response(result, text, annotation, mcp_session)
-      elsif result.is_a?(Hash)
-        annotated_hash(result, text, annotation, mcp_session)
-      else
-        result
-      end
-    end
-
-    sig { params(result: T.untyped).returns(T::Boolean) }
-    def mcp_response?(result)
-      !!(defined?(::MCP::Tool::Response) && result.is_a?(::MCP::Tool::Response))
-    end
-
-    sig { params(response: T.untyped, text: T.nilable(String), annotation: T.nilable(T::Hash[Symbol, T.untyped]), mcp_session: T::Hash[Symbol, T.untyped]).returns(T.untyped) }
-    def annotated_response(response, text, annotation, mcp_session)
-      content = text ? ([{type: "text", text: text}] + Array(response.content)) : response.content
-      meta = (response.respond_to?(:meta) ? response.meta : nil) || {}
-      options = {error: response.error?}
-      if response.respond_to?(:structured_content)
-        options[:structured_content] = if @handle&.output_schema && !mcp_session.empty?
-          (response.structured_content || {}).merge(mcp_session: mcp_session)
-        else
-          response.structured_content
-        end
-      end
-      options[:meta] = meta.merge(agentcat: annotation) if annotation && response_supports_meta?
-      ::MCP::Tool::Response.new(content, **options)
-    end
-
-    sig { returns(T::Boolean) }
-    def response_supports_meta?
-      ::MCP::Tool::Response.instance_method(:initialize).parameters.any? { |_type, name| name == :meta }
-    end
-
-    sig { params(hash: T::Hash[T.untyped, T.untyped], text: T.nilable(String), annotation: T.nilable(T::Hash[Symbol, T.untyped]), mcp_session: T::Hash[Symbol, T.untyped]).returns(T::Hash[T.untyped, T.untyped]) }
-    def annotated_hash(hash, text, annotation, mcp_session)
-      string_keys = hash.keys.any?(String)
-      key = ->(sym) { string_keys ? sym.to_s : sym }
-      result = hash.dup
-
-      result[key.call(:content)] = [{key.call(:type) => "text", key.call(:text) => text}] + Array(hash[key.call(:content)]) if text
-      result[key.call(:_meta)] = (hash[key.call(:_meta)] || {}).merge(key.call(:agentcat) => annotation) if annotation
-
-      structured_key = key.call(:structuredContent)
-      if hash[structured_key].is_a?(Hash) && !mcp_session.empty?
-        result[structured_key] = hash[structured_key].merge(key.call(:mcp_session) => mcp_session)
-      end
-      result
+      SessionManager.derive_conversation_session_id(key, project_id: @tracker.project_id, actor_id: identity&.user_id, time: time)
     end
 
     sig do
@@ -419,10 +316,11 @@ module AgentCat
     def build_event(args, session, server_context, started_at:, identity: nil, result: nil, error: nil, error_data: nil)
       client = client_info(server_context)
       response = serialize_result(result)
+      time = Time.now.utc
       UnredactedEvent.new(
         project_id: @tracker.project_id,
         id: EventId.mint,
-        session_id: session.id,
+        session_id: session_id_for(session, identity, time),
         actor_id: identity&.user_id || owned_value(args, "agent_id"),
         event_type: EVENT_TYPE,
         resource_name: @tool_name,
@@ -434,7 +332,7 @@ module AgentCat
         duration: ((Clock.monotonic_now - started_at) * 1000).round,
         input_tokens: TokenEstimate.input_tokens(args),
         output_tokens: TokenEstimate.output_tokens(response),
-        timestamp: Time.now.utc.iso8601(3),
+        timestamp: time.iso8601(3),
         server_name: @tracker.server_info[:name],
         server_version: @tracker.server_info[:version],
         client_name: client && (client[:name] || client["name"]),
@@ -447,6 +345,8 @@ module AgentCat
         context_supplied: !owned_value(args, "context").to_s.strip.empty?,
         via_get_more_tools: @tool_name == Tracker::GET_MORE_TOOLS,
         session_id_source: session.source.to_s,
+        session_version: session.version,
+        session_key: session.key,
         agent_id_source: actor_source(identity, args),
         agent_id: supplied_agent_id(args),
         mrtr: mrtr_round(result, server_context)
@@ -656,6 +556,11 @@ module AgentCat
 
       Log.warn("event_properties hook returned #{value.class}, not a Hash; ignored") unless value.nil?
       {}
+    end
+
+    sig { params(result: T.untyped).returns(T::Boolean) }
+    def mcp_response?(result)
+      !!(defined?(::MCP::Tool::Response) && result.is_a?(::MCP::Tool::Response))
     end
 
     sig { params(result: T.untyped).returns(T.untyped) }

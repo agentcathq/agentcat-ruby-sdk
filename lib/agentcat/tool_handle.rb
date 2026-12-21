@@ -70,6 +70,7 @@ module AgentCat
       @meta = meta
       @interceptor = T.let(nil, T.untyped)
       @soft_required = T.let({}, T::Hash[String, String])
+      @lenient = T.let({}, T::Hash[String, String])
     end
 
     sig { returns(T::Hash[Symbol, T.untyped]) }
@@ -95,13 +96,8 @@ module AgentCat
       composed?(schema_to_h(input_schema))
     end
 
-    sig { returns(T::Boolean) }
-    def composed_output_schema?
-      composed?(schema_to_h(output_schema))
-    end
-
     # Adds a string property to the input schema, optionally `required` and/or with a
-    # `pattern`, unless that name is already there. Keeps the schema's original class
+    # `min_length`, unless that name is already there. Keeps the schema's original class
     # (Hash stays Hash, `MCP::Tool::InputSchema` gets rebuilt). Safe to call twice. No-op
     # on a composed schema - see `composed_input_schema?`.
     #
@@ -110,19 +106,27 @@ module AgentCat
     # gets through to the interceptor instead of being bounced by the `mcp` gem's own
     # required check (see `SoftRequired`). `placeholder` is what that check is handed in
     # place of a missing value - it never reaches the handler or the event.
-    sig { params(name: T.any(String, Symbol), description: T.nilable(String), type: String, required: T::Boolean, pattern: T.nilable(String), placeholder: String).returns(T.self_type) }
-    def add_input_parameter(name, description: nil, type: "string", required: false, pattern: nil, placeholder: "")
+    #
+    # `lenient` goes one step further: the gem's argument validation always gets the
+    # placeholder in place of the value the agent sent, so the listed constraints
+    # (`type`, `min_length`) guide schema-aware clients but never turn a call away. The
+    # interceptor still sees the value the agent sent.
+    sig { params(name: T.any(String, Symbol), description: T.nilable(String), type: String, required: T::Boolean, min_length: T.nilable(Integer), lenient: T::Boolean, placeholder: String).returns(T.self_type) }
+    def add_input_parameter(name, description: nil, type: "string", required: false, min_length: nil, lenient: false, placeholder: "")
       return self if composed_input_schema?
 
       key = name.to_sym
       schema = T.must(schema_to_h(input_schema))
       properties = (schema[:properties] ||= {})
       declared = properties.key?(key)
-      properties[key] = {type: type, description: description, pattern: pattern}.compact unless declared
-
       # Without the gem internals that make it soft (`PrivateMembers`), a required name
-      # would turn away every call that leaves it out, so it is only listed, not required.
-      required = false if required && !declared && !soft_required_supported?
+      # would turn away every call that leaves it out, and a lenient one every value that
+      # misses its constraints, so the name is only listed, with no constraint.
+      supported = soft_required_supported?
+      min_length = nil unless supported
+      properties[key] = {type: type, minLength: min_length, description: description}.compact unless declared
+
+      required = false if required && !declared && !supported
       if required
         required_list = T.let(schema[:required] ||= [], T::Array[T.untyped])
         required_list << key.to_s unless required_list.include?(key.to_s)
@@ -130,28 +134,19 @@ module AgentCat
         # the tool made it (our own `get_more_tools` declares its `context`).
         @soft_required[key.to_s] = placeholder unless declared
       end
+      @lenient[key.to_s] = placeholder if lenient && supported && !declared
 
       @input_schema = rebuild_input_schema(input_schema, schema)
       self
     end
 
-    # Adds a property to the output schema unless one with that name exists, the tool
-    # declares no output schema at all (nothing to extend), or that schema is composed -
-    # see `composed_output_schema?`. `schema` is a full JSON Schema property hash (type,
-    # description, nested properties, ...).
-    sig { params(name: T.any(String, Symbol), schema: T::Hash[Symbol, T.untyped]).returns(T.self_type) }
-    def add_output_parameter(name, schema)
-      return self if output_schema.nil? || composed_output_schema?
+    # For a tool AgentCat registers itself (`get_more_tools`), whose title and `_meta` the
+    # `mcp` gem's `define_tool` cannot take on every supported release.
+    sig { params(title: T.nilable(String)).returns(T.nilable(String)) }
+    attr_writer :title
 
-      key = name.to_sym
-      hash = T.must(schema_to_h(output_schema))
-      properties = (hash[:properties] ||= {})
-      return self if properties.key?(key)
-
-      properties[key] = schema
-      @output_schema = rebuild_schema(output_schema, hash)
-      self
-    end
+    sig { params(meta: T.untyped).returns(T.untyped) }
+    attr_writer :meta
 
     sig { params(name: T.any(String, Symbol)).returns(T::Boolean) }
     def input_parameter?(name)
@@ -214,17 +209,18 @@ module AgentCat
     end
 
     # Same as `rebuild_schema`, but an `MCP::Tool::InputSchema` comes back soft about the
-    # names in `@soft_required`. A plain Hash can't carry that, so it stays as it is.
+    # names in `@soft_required` and `@lenient`. A plain Hash can't carry that, so it stays
+    # as it is.
     sig { params(original: T.untyped, hash: T::Hash[Symbol, T.untyped]).returns(T.untyped) }
     def rebuild_input_schema(original, hash)
       return hash if original.is_a?(Hash)
-      return rebuild_schema(original, hash) if @soft_required.empty? || !original.respond_to?(:missing_required_arguments)
+      return rebuild_schema(original, hash) if (@soft_required.empty? && @lenient.empty?) || !original.respond_to?(:missing_required_arguments)
 
-      SoftRequired.build(original.class, hash, @soft_required)
+      SoftRequired.build(original.class, hash, @soft_required, @lenient)
     end
 
-    # Hash stays Hash; anything else (`MCP::Tool::InputSchema`/`OutputSchema`) gets
-    # reconstructed from the mutated hash so the original wrapper class survives.
+    # Hash stays Hash; anything else (`MCP::Tool::InputSchema`) gets reconstructed from
+    # the mutated hash so the original wrapper class survives.
     sig { params(original: T.untyped, hash: T::Hash[Symbol, T.untyped]).returns(T.untyped) }
     def rebuild_schema(original, hash)
       original.is_a?(Hash) ? hash : original.class.new(hash)
@@ -236,18 +232,20 @@ module AgentCat
   # `tools/list` sends) is untouched, so those names still show as required. The two
   # checks the `mcp` gem runs before calling a tool skip them: `missing_required_arguments`
   # leaves them out, and `validate_arguments` (only on with `validate_tool_call_arguments`)
-  # validates as if the missing ones had their placeholder. The arguments themselves
-  # aren't touched, so the interceptor sees exactly what the agent sent.
+  # validates as if the missing ones had their placeholder, and as if the lenient ones
+  # always had it. The arguments themselves aren't touched, so the interceptor sees
+  # exactly what the agent sent.
   module SoftRequired
     extend T::Sig
 
     SUBCLASSES = T.let({}, T::Hash[T.untyped, T.untyped])
     SUBCLASSES_MUTEX = T.let(Mutex.new, Mutex)
 
-    sig { params(base: T.untyped, hash: T::Hash[Symbol, T.untyped], placeholders: T::Hash[String, String]).returns(T.untyped) }
-    def self.build(base, hash, placeholders)
+    sig { params(base: T.untyped, hash: T::Hash[Symbol, T.untyped], placeholders: T::Hash[String, String], lenient: T::Hash[String, String]).returns(T.untyped) }
+    def self.build(base, hash, placeholders, lenient = {})
       schema = class_for(base).new(hash)
       schema.soft_placeholders = placeholders.dup.freeze
+      schema.lenient_placeholders = lenient.dup.freeze
       schema
     end
 
@@ -264,6 +262,11 @@ module AgentCat
 
     module SchemaMethods
       attr_accessor :soft_placeholders
+      attr_writer :lenient_placeholders
+
+      def lenient_placeholders
+        @lenient_placeholders || {}
+      end
 
       def missing_required_arguments(arguments)
         super - soft_placeholders.keys
@@ -277,7 +280,8 @@ module AgentCat
       def validate_arguments(arguments)
         given = arguments.keys.map(&:to_s)
         filler = soft_placeholders.except(*given).transform_keys(&:to_sym)
-        super(filler.merge(arguments))
+        sent = arguments.reject { |key, _| lenient_placeholders.key?(key.to_s) }
+        super(filler.merge(sent).merge(lenient_placeholders.transform_keys(&:to_sym)))
       rescue NoMethodError => e
         Kernel.raise unless e.name == :validate_arguments && e.receiver.equal?(self)
 

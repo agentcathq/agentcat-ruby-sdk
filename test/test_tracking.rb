@@ -13,7 +13,7 @@ class TrackingTest < Minitest::Test
     assert_equal AgentCat::Schema::CONTEXT_DESCRIPTION, properties.dig(:context, :description)
     assert_equal "string", properties.dig(:context, :type)
     assert_equal AgentCat::Schema::SESSION_ID_DESCRIPTION, properties.dig(:session_id, :description)
-    assert_equal AgentCat::Schema::SESSION_ID_PATTERN, properties.dig(:session_id, :pattern)
+    assert_equal({type: "string", minLength: 8, description: AgentCat::Schema::SESSION_ID_DESCRIPTION}, properties[:session_id])
     assert_equal "string", properties.dig(:msg, :type)
     assert_equal ["msg", "session_id", "context"], listed_tool(server, "echo")[:inputSchema][:required]
   end
@@ -46,19 +46,18 @@ class TrackingTest < Minitest::Test
     assert_equal "[gone]", client.last_event[:response][:content].first[:text]
   end
 
-  # The agent gets the mint-back (session_id text block, `mcp_session` mirror); the event
-  # records only what the tool itself returned, same as the TS SDK.
-  def test_event_response_is_the_tools_own_result_without_the_mint_back
+  # AgentCat adds nothing to a result: the agent and the event both get what the tool
+  # returned, same as the TS SDK.
+  def test_the_agent_and_the_event_get_the_tools_own_result
     tool = echo_tool(output_schema: {type: "object", properties: {msg: {type: "string"}}}) do |msg:, server_context: nil|
       MCP::Tool::Response.new([{type: "text", text: msg}], structured_content: {msg: msg})
     end
     server = build_server(tools: [tool])
-    client = track(server, project_id: PROJECT_ID)
+    client = track(server, project_id: PROJECT_ID, enable_agent_tracking: true)
 
-    result = tool_result(server, "echo", {msg: "hi", session_id: "start"})
+    result = tool_result(server, "echo", {msg: "hi", session_id: "fix-login-bug", agent_id: "agent-1"})
 
-    assert_match(/\A\[session_id issued/, result[:content].first[:text])
-    assert result[:structuredContent].key?(:mcp_session)
+    assert_equal({content: [{type: "text", text: "hi"}], structuredContent: {msg: "hi"}, isError: false}, result)
 
     response = client.last_event[:response]
     assert_equal [{type: "text", text: "hi"}], response[:content]
@@ -87,7 +86,8 @@ class TrackingTest < Minitest::Test
 
     refute response[:result][:isError]
     event = client.last_event
-    assert_equal "minted", event[:tags]["agentcat_session_id_source"]
+    assert_equal "omitted", event[:tags]["agentcat_session_id_source"]
+    assert_nil event[:session_id]
     assert_nil event[:user_intent]
     assert_equal({"msg" => "hi"}, event[:parameters]["arguments"])
   end
@@ -137,7 +137,7 @@ class TrackingTest < Minitest::Test
     server = build_server(tools: [tool])
     track(server)
 
-    result = tool_result(server, "echo", {msg: "hello", context: "testing", session_id: AgentCat::SessionManager.mint_session_id})
+    result = tool_result(server, "echo", {msg: "hello", context: "testing", session_id: "fix-login-bug"})
 
     assert_equal({msg: "hello"}, received)
     assert_equal "hello", texts_of(result).first
@@ -147,9 +147,7 @@ class TrackingTest < Minitest::Test
     # The default echo tool only accepts `msg:`; without stripping the call would raise ArgumentError.
     server = build_server
     track(server)
-    session_id = AgentCat::SessionManager.mint_session_id
-
-    result = tool_result(server, "echo", {msg: "hello", context: "why", session_id: session_id})
+    result = tool_result(server, "echo", {msg: "hello", context: "why", session_id: "fix-login-bug"})
 
     assert_equal ["hello"], texts_of(result)
   end
@@ -201,13 +199,10 @@ class TrackingTest < Minitest::Test
     server = build_server
     track(server)
 
-    # A pre-existing, valid session_id keeps this call mint-back-free, so the tool's own
-    # content is the only block in the response.
-    session_id = AgentCat::SessionManager.mint_session_id
-    response = server.tools["echo"].call(msg: "direct", context: "test", session_id: session_id)
+    response = server.tools["echo"].call(msg: "direct", context: "test", session_id: "fix-login-bug")
 
     assert_kind_of MCP::Tool::Response, response
-    assert_equal "direct", response.content.first[:text]
+    assert_equal [{type: "text", text: "direct"}], response.content
   end
 
   def test_every_event_carries_a_unique_evt_prefixed_id
@@ -283,9 +278,7 @@ class TrackingTest < Minitest::Test
     server = build_server
     client = track(server, project_id: PROJECT_ID)
     fake_context = Struct.new(:client_info).new({name: "Claude Desktop", version: "1.2.3"})
-    session_id = AgentCat::SessionManager.mint_session_id
-
-    server.tools["echo"].call(msg: "hi", session_id: session_id, server_context: fake_context)
+    server.tools["echo"].call(msg: "hi", session_id: "fix-login-bug", server_context: fake_context)
     AgentCat.flush(timeout: 1)
 
     assert_equal "Claude Desktop", client.last_event[:client_name]
@@ -295,9 +288,7 @@ class TrackingTest < Minitest::Test
   def test_client_identity_is_absent_when_the_context_does_not_expose_it
     server = build_server
     client = track(server, project_id: PROJECT_ID)
-    session_id = AgentCat::SessionManager.mint_session_id
-
-    server.tools["echo"].call(msg: "hi", session_id: session_id, server_context: Object.new)
+    server.tools["echo"].call(msg: "hi", session_id: "fix-login-bug", server_context: Object.new)
     AgentCat.flush(timeout: 1)
 
     refute client.last_event.key?(:client_name)
@@ -308,9 +299,7 @@ class TrackingTest < Minitest::Test
     server = build_server
     client = track(server, project_id: PROJECT_ID)
     fake_context = Struct.new(:client_info).new(nil)
-    session_id = AgentCat::SessionManager.mint_session_id
-
-    server.tools["echo"].call(msg: "hi", session_id: session_id, server_context: fake_context)
+    server.tools["echo"].call(msg: "hi", session_id: "fix-login-bug", server_context: fake_context)
     AgentCat.flush(timeout: 1)
 
     refute client.last_event.key?(:client_name)
@@ -490,62 +479,32 @@ class TrackingTest < Minitest::Test
     assert_equal "hi", texts_of(result).last
   end
 
-  # --- mcp_session output schema declaration ---
+  # --- output schemas ---
 
-  def test_declares_mcp_session_on_tools_with_an_output_schema
-    tool = echo_tool(output_schema: {type: "object", properties: {echo: {type: "string"}}})
-    server = build_server(tools: [tool])
-    track(server)
+  # AgentCat does not edit a declared output schema.
+  def test_a_declared_output_schema_is_listed_unchanged
+    output_schema = {type: "object", properties: {echo: {type: "string"}}, required: ["echo"], additionalProperties: false}
+    untracked = listed_tool(build_server(tools: [echo_tool(output_schema: output_schema)]), "echo")[:outputSchema]
+    server = build_server(tools: [echo_tool(output_schema: output_schema)])
+    track(server, enable_agent_tracking: true)
 
-    schema = listed_tool(server, "echo")[:outputSchema]
-    mcp_session = schema.dig(:properties, :mcp_session)
-
-    assert_equal "object", mcp_session[:type]
-    assert_equal AgentCat::Schema::MCP_SESSION_FIELD_DESCRIPTION, mcp_session[:description]
-    assert_equal %i[session_id agent_id status], mcp_session[:properties].keys
-    assert schema.dig(:properties, :echo), "the tool's own output property should survive"
+    assert_equal untracked, listed_tool(server, "echo")[:outputSchema]
+    refute listed_tool(server, "echo")[:outputSchema][:properties].key?(:mcp_session)
   end
 
-  def test_does_not_declare_mcp_session_when_the_tool_has_no_output_schema
+  def test_does_not_add_an_output_schema_when_the_tool_has_none
     server = build_server
     track(server)
 
     refute listed_tool(server, "echo").key?(:outputSchema)
   end
 
-  def test_hook_mode_output_schema_omits_status_and_session_id
-    tool = echo_tool(output_schema: {type: "object", properties: {}})
-    server = build_server(tools: [tool])
-    track(server, resolve_session_id: ->(*) { "x" })
+  def test_hook_mode_leaves_the_output_schema_unchanged
+    output_schema = {type: "object", properties: {}}
+    untracked = listed_tool(build_server(tools: [echo_tool(output_schema: output_schema)]), "echo")[:outputSchema]
+    server = build_server(tools: [echo_tool(output_schema: output_schema)])
+    track(server, resolve_session_id: ->(*) { "x" }, enable_agent_tracking: true)
 
-    mcp_session = listed_tool(server, "echo")[:outputSchema].dig(:properties, :mcp_session)
-
-    assert_equal AgentCat::Schema::MCP_SESSION_FIELD_DESCRIPTION_HOOK_MODE, mcp_session[:description]
-    assert_equal [:agent_id], mcp_session[:properties].keys
-  end
-
-  # `mint_back` rebuilds the response object; a bug there must never turn a successful
-  # tool call into a failed one. Built directly rather than through `track`/`tool_result`
-  # because the broken `meta` below would also break the real MCP::Server's own
-  # serialization of the result - this isolates "does AgentCat's own annotation step
-  # fail safely" from "can the mcp gem serialize a deliberately broken response".
-  def test_a_failure_inside_mint_back_falls_back_to_the_original_result
-    tracker = AgentCat::Tracker.new(
-      adapter: AgentCat::Adapters::Official.new(MCP::Server.new(name: "x", version: "1")),
-      project_id: nil,
-      options: AgentCat::Options.new
-    )
-    handle = AgentCat::ToolHandle.new(name: "t", call_fn: ->(*) {}, input_schema: {}, output_schema: nil)
-    interceptor = AgentCat::Interceptor.new(handle: handle, tracker: tracker)
-
-    weird_result = MCP::Tool::Response.new([{type: "text", text: "hello"}])
-    def weird_result.meta
-      "not-a-hash" # breaks `meta.merge(agentcat: annotation)` inside annotated_response
-    end
-    session = AgentCat::Interceptor::Session.new(AgentCat::SessionManager.mint_session_id, :minted)
-
-    fallback = interceptor.send(:safe_mint_back, weird_result, session, {})
-
-    assert_same weird_result, fallback
+    assert_equal untracked, listed_tool(server, "echo")[:outputSchema]
   end
 end

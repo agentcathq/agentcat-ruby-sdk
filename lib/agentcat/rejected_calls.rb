@@ -46,8 +46,7 @@ module AgentCat
       end
 
       # Runs the gem's `call_tool` and records the call when the gem turned it away. The
-      # gem's result and exception always reach the client as the gem made them, apart
-      # from the mint-back on an isError result.
+      # gem's result and exception always reach the client as the gem made them.
       sig { params(server: T.untyped, request: T.untyped, options: T::Hash[Symbol, T.untyped], block: T.proc.returns(T.untyped)).returns(T.untyped) }
       def around(server, request, options, &block)
         watch = watch(server, request, options)

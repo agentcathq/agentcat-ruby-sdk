@@ -55,12 +55,19 @@ module AgentCat
     # update, that needs to show up instead of quietly degrading.
     prop :context_supplied, T::Boolean, default: false
     prop :via_get_more_tools, T::Boolean, default: false
-    # Why session_id/actor_id ended up what they did — minted/supplied/invalid/hook/
-    # stateless/foreign for the session, identified/supplied/foreign for the actor. `nil`
-    # when there's nothing to explain. Goes out as tags (`agentcat_session_id_source`,
+    # Why session_id/actor_id ended up what they did — supplied/omitted/hook/stateless/
+    # foreign for the session, identified/supplied/foreign for the actor. `nil` when
+    # there's nothing to explain. Goes out as tags (`agentcat_session_id_source`,
     # `agentcat_agent_id_source`), not properties — see `wire_tags`.
     prop :session_id_source, T.nilable(String)
     prop :agent_id_source, T.nilable(String)
+    # "2" when the session follows the one-step handshake (the agent's `session_id`
+    # argument was read: source supplied or omitted), so the AgentCat backend can assign
+    # a session to an event without one. Goes out as the `agentcat_session_version` tag.
+    prop :session_version, T.nilable(String), default: nil
+    # The conversation value the agent sent as `session_id`, before hashing (source
+    # supplied only). Goes out as the `agentcat_session_key` tag, clamped like agent_id.
+    prop :session_key, T.nilable(String), default: nil
     # The agent_id the agent sent on this call, verbatim. Goes out as the
     # `agentcat_agent_id` tag (clamped, see `wire_tags`), same as the Go/TS SDKs — with
     # `identify` set, `actor_id` is the human, so this is the only place it shows up.
@@ -69,9 +76,11 @@ module AgentCat
     # ordinary call. Goes out as the `agentcat_mrtr` tag, same as the Go/TS SDKs.
     prop :mrtr, T.nilable(String), default: nil
 
-    # SDK tags skip the customer tag validation, so the agent_id copy gets clamped here
-    # the same way the Go/TS SDKs do it: CR/LF to a space, at most 200 UTF-16 code units.
+    # SDK tags skip the customer tag validation, so the agent_id and session key copies
+    # get clamped here the same way the Go/TS SDKs do it: CR/LF to a space, at most 200
+    # UTF-16 code units.
     MAX_AGENT_ID_TAG_LENGTH = 200
+    MAX_SESSION_KEY_TAG_LENGTH = 200
 
     # message, then type, then default. Shared so every exporter agrees on the fallback
     # order instead of reimplementing it three times.
@@ -145,6 +154,8 @@ module AgentCat
     def wire_tags
       merged = tags.dup
       merged["agentcat_session_id_source"] = T.must(session_id_source) if session_id_source
+      merged["agentcat_session_version"] = T.must(session_version) if session_version
+      merged["agentcat_session_key"] = Text.utf16_slice(T.must(session_key).tr("\r\n", "  "), MAX_SESSION_KEY_TAG_LENGTH) if session_key
       merged["agentcat_agent_id"] = Text.utf16_slice(T.must(agent_id).tr("\r\n", "  "), MAX_AGENT_ID_TAG_LENGTH) if agent_id
       merged["agentcat_mrtr"] = T.must(mrtr) if mrtr
       merged["agentcat_agent_id_source"] = T.must(agent_id_source) if agent_id_source

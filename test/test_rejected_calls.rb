@@ -3,8 +3,7 @@ require "minitest/mock"
 
 # As in TS, a `tools/call` the `mcp` gem turns away before the tool runs - no
 # tool by that name, or arguments that fail its required/schema check - is recorded as
-# one error event. The gem's JSON-RPC answer reaches the client as the gem made it; an
-# isError result gets the session block like any tool result (TS v1).
+# one error event. The gem's JSON-RPC answer reaches the client exactly as the gem made it.
 class RejectedCallsTest < Minitest::Test
   include AgentCatTestHelpers
 
@@ -32,53 +31,51 @@ class RejectedCallsTest < Minitest::Test
     assert_nil event[:response]
     assert_equal({"q" => 1}, event[:parameters]["arguments"])
     assert_equal 2, event[:parameters]["extra"]["requestId"]
-    assert_equal "minted", event[:tags]["agentcat_session_id_source"]
-    assert_match(/\Ases_/, event[:session_id])
+    assert_equal "omitted", event[:tags]["agentcat_session_id_source"]
+    assert_nil event[:session_id]
   end
 
-  def test_unknown_tool_keeps_a_supplied_session
+  def test_unknown_tool_derives_the_session_of_the_conversation
     server = build_server
     client = track(server, project_id: PROJECT_ID)
-    session_id = agentcat_meta(tool_result(server, "echo", {msg: "hi"}))[:session_id]
+    tool_result(server, "echo", {msg: "hi", session_id: "fix-login-bug"})
+    session_id = client.last_event[:session_id]
 
-    rpc(server, "nope", {session_id: session_id})
+    rpc(server, "nope", {session_id: "fix-login-bug"})
     AgentCat.flush(timeout: 1)
 
     assert_equal session_id, client.last_event[:session_id]
     assert_equal "supplied", client.last_event[:tags]["agentcat_session_id_source"]
   end
 
-  def test_missing_required_argument_records_one_error_event_and_mints_back
+  def test_missing_required_argument_records_one_error_event_and_leaves_the_response_unchanged
+    untracked = rpc(build_server, "echo", {context: "say hi"})[:result]
     server = build_server
     client = track(server, project_id: PROJECT_ID)
 
     result = rpc(server, "echo", {context: "say hi"})[:result]
     AgentCat.flush(timeout: 1)
 
-    assert result[:isError]
-    texts = texts_of(result)
-    assert_equal 2, texts.size
-    assert_match(/\A\[session_id issued/, texts.first)
-    assert_equal "Missing required arguments: msg", texts.last
+    assert_equal untracked, result
+    assert_equal({content: [{type: "text", text: "Missing required arguments: msg"}], isError: true}, result)
     assert_equal 1, client.events.size
     event = client.last_event
     assert_equal "echo", event[:resource_name]
     assert event[:is_error]
     assert_equal({"message" => "Missing required arguments: msg", "platform" => "ruby"}, event[:error])
-    # The event records the gem's own result; the session block is for the agent only.
     assert_equal ["Missing required arguments: msg"], event[:response][:content].map { |block| block[:text] }
     assert_equal "say hi", event[:user_intent]
-    assert_equal agentcat_meta(result)[:session_id], event[:session_id]
+    assert_nil event[:session_id]
+    assert_equal "omitted", event[:tags]["agentcat_session_id_source"]
   end
 
-  # With a session the agent already has, there is nothing to tell it: the gem's answer
-  # goes out exactly as an untracked server would send it.
   def test_missing_required_argument_with_a_supplied_session_leaves_the_response_unchanged
     server = build_server
     client = track(server, project_id: PROJECT_ID)
-    session_id = agentcat_meta(tool_result(server, "echo", {msg: "hi"}))[:session_id]
+    tool_result(server, "echo", {msg: "hi", session_id: "fix-login-bug"})
+    session_id = client.last_event[:session_id]
 
-    response = rpc(server, "echo", {session_id: session_id})
+    response = rpc(server, "echo", {session_id: "fix-login-bug"})
     AgentCat.flush(timeout: 1)
 
     assert_equal({content: [{type: "text", text: "Missing required arguments: msg"}], isError: true}, response[:result])

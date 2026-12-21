@@ -10,36 +10,39 @@ class DiagnosticTagsTest < Minitest::Test
     event[:tags]["agentcat_#{name}_source"]
   end
 
-  def test_minted_session_source
+  def test_omitted_session_source
     server = build_server
     client = track(server, project_id: PROJECT_ID)
 
-    tool_result(server, "echo", {msg: "hello"})
+    tool_result(server, "echo", {msg: "hello", session_id: "start"})
 
-    assert_equal "minted", source_tag_of(client.last_event, "session_id")
+    assert_equal "omitted", source_tag_of(client.last_event, "session_id")
+    assert_equal "2", client.last_event[:tags]["agentcat_session_version"]
+    refute client.last_event[:tags].key?("agentcat_session_key")
   end
 
   def test_supplied_session_source
     server = build_server
     client = track(server, project_id: PROJECT_ID)
-    session_id = AgentCat::SessionManager.mint_session_id
 
-    tool_result(server, "echo", {msg: "hello", session_id: session_id})
+    tool_result(server, "echo", {msg: "hello", session_id: "fix-login-bug"})
 
     assert_equal "supplied", source_tag_of(client.last_event, "session_id")
+    assert_equal "2", client.last_event[:tags]["agentcat_session_version"]
+    assert_equal "fix-login-bug", client.last_event[:tags]["agentcat_session_key"]
   end
 
-  def test_invalid_session_source
+  # The key tag carries the value before hashing, trimmed, and clamped like agent_id:
+  # CR/LF become spaces, at most 200 characters.
+  def test_session_key_tag_is_trimmed_and_clamped
     server = build_server
     client = track(server, project_id: PROJECT_ID)
 
-    # Goes through the ToolHandle directly: a malformed session_id now fails the schema
-    # `pattern` before Interceptor#resolve_session's :invalid branch runs on the standard
-    # tools/call path (see test_sessions.rb for the pair of tests dedicated to that).
-    server.tools["echo"].call(msg: "hello", session_id: "not-a-real-id")
-    AgentCat.flush(timeout: 1)
+    tool_result(server, "echo", {msg: "hello", session_id: "  a\r\nb#{"x" * 300}  "})
 
-    assert_equal "invalid", source_tag_of(client.last_event, "session_id")
+    tag = client.last_event[:tags]["agentcat_session_key"]
+    assert_equal 200, tag.length
+    assert tag.start_with?("a  bx")
   end
 
   def test_hook_session_source
@@ -50,6 +53,8 @@ class DiagnosticTagsTest < Minitest::Test
     tool_result(server, "echo", {msg: "hello"})
 
     assert_equal "hook", source_tag_of(client.last_event, "session_id")
+    refute client.last_event[:tags].key?("agentcat_session_version")
+    refute client.last_event[:tags].key?("agentcat_session_key")
   end
 
   def test_stateless_session_source
@@ -59,6 +64,7 @@ class DiagnosticTagsTest < Minitest::Test
     tool_result(server, "echo", {msg: "hello"})
 
     assert_equal "stateless", source_tag_of(client.last_event, "session_id")
+    refute client.last_event[:tags].key?("agentcat_session_version")
   end
 
   def test_foreign_session_source
@@ -71,6 +77,8 @@ class DiagnosticTagsTest < Minitest::Test
     tool_result(server, "owner", {session_id: "host-owned"})
 
     assert_equal "foreign", source_tag_of(client.last_event, "session_id")
+    refute client.last_event[:tags].key?("agentcat_session_version")
+    refute client.last_event[:tags].key?("agentcat_session_key")
   end
 
   def test_identified_actor_source

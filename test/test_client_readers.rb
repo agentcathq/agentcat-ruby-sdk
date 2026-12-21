@@ -72,7 +72,7 @@ class ClientReadersTest < Minitest::Test
 
     server = build_server
     client = track(server, project_id: PROJECT_ID)
-    server.tools["echo"].call(msg: "hi", session_id: AgentCat::SessionManager.mint_session_id, server_context: context)
+    server.tools["echo"].call(msg: "hi", session_id: "test-conversation", server_context: context)
     AgentCat.flush(timeout: 1)
 
     refute_nil client.last_event

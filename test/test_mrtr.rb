@@ -2,8 +2,8 @@ require_relative "test_helper"
 
 # Multi round-trip requests (SEP-2322): a tool can answer `input_required` instead of a
 # result, and the agent retries with `inputResponses`. Same handling as the Go/TS SDKs:
-# the intermediate round is tagged and left undecorated, the retry is tagged
-# `continuation` and gets the usual mint-back.
+# the intermediate round is tagged `input_required`, the retry is tagged `continuation`,
+# and both results reach the agent unchanged.
 class MrtrTest < Minitest::Test
   include AgentCatTestHelpers
 
@@ -58,7 +58,6 @@ class MrtrTest < Minitest::Test
     refute event[:is_error]
   end
 
-  # The completing round carries the session text and the `mcp_session` mirror, not this one.
   def test_input_required_round_is_not_decorated
     server = build_server(tools: [asking_tool(output_schema: {type: "object", properties: {answer: {type: "string"}}})])
     track(server, project_id: PROJECT_ID)
@@ -68,15 +67,15 @@ class MrtrTest < Minitest::Test
     assert_equal({resultType: "input_required", requestState: "round-1"}, response[:result])
   end
 
-  def test_continuation_round_is_tagged_and_decorated
-    server = build_server(tools: [asking_tool])
+  def test_continuation_round_is_tagged_and_not_decorated
+    server = build_server(tools: [asking_tool(output_schema: {type: "object", properties: {answer: {type: "string"}}})])
     client = track(server, project_id: PROJECT_ID)
 
     response = retry_round(server)
 
     assert_equal "continuation", client.last_event[:tags]["agentcat_mrtr"]
-    assert_match(/\A\[session_id issued/, response[:result][:content].first[:text])
-    assert_equal "done", response[:result][:content].last[:text]
+    assert_equal ["done"], texts_of(response[:result])
+    assert_equal({answer: "done"}, response[:result][:structuredContent])
   end
 
   # A retry that asks for more input again is an intermediate round, not a continuation.

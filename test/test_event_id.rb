@@ -22,6 +22,6 @@ class EventIdTest < Minitest::Test
     body = event_id.delete_prefix("evt_")
 
     assert_equal 27, body.length
-    assert AgentCat::SessionManager.valid?("ses_#{body}") # same KSUID body as sessions
+    assert_match(/\Ases_[0-9A-Za-z]{27}\z/, "ses_#{body}") # same KSUID body as sessions
   end
 end

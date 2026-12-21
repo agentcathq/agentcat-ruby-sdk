@@ -114,4 +114,26 @@ class OptionsTest < Minitest::Test
     end
     assert_raises(TypeError) { AgentCat::Options.new(api_base_url: :symbol) }
   end
+
+  def test_get_more_tools_security_schemes_defaults_to_nil
+    assert_nil AgentCat::Options.new.get_more_tools_security_schemes
+  end
+
+  def test_get_more_tools_security_schemes_accepts_an_array_of_schemes
+    schemes = [{type: "noauth"}, {"type" => "oauth2", "scopes" => ["read"]}]
+    log = capture_log { assert_equal schemes, AgentCat::Options.new(get_more_tools_security_schemes: schemes).get_more_tools_security_schemes }
+
+    assert_empty log
+  end
+
+  def test_bad_get_more_tools_security_schemes_warn_and_are_ignored
+    ["noauth", {type: "noauth"}, ["noauth"], [{scopes: ["read"]}]].each do |bad|
+      AgentCat::Log.reset!
+      options = nil
+      log = capture_log { options = AgentCat::Options.new(get_more_tools_security_schemes: bad) }
+
+      assert_nil options.get_more_tools_security_schemes, bad.inspect
+      assert_equal ["WARN: Options#get_more_tools_security_schemes must be an Array of Hashes with a type, got #{bad.class}; get_more_tools copies the schemes all of your tools share"], log.lines(chomp: true)
+    end
+  end
 end
